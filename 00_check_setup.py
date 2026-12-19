@@ -10,6 +10,7 @@ if not os.path.exists(".env"):
 load_dotenv()
 
 checks = {
+    "Agent LLM": ["LLM_API_KEY"],
     "Qwen Cloud": ["QWEN_API_KEY"],
     "Daytona": ["DAYTONA_API_KEY"],
     "Nosana": ["NOSANA_API_KEY", "NOSANA_MODEL"],

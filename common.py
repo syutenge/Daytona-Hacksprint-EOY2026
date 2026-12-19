@@ -13,6 +13,10 @@ QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen-plus")
 NOSANA_BASE_URL = os.getenv("NOSANA_BASE_URL", "https://inference.nosana.com/v1")
 NOSANA_MODEL = os.getenv("NOSANA_MODEL", "")
 
+# The agent harness uses whichever OpenAI-compatible provider LLM_* points at (DeepSeek by default).
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat")
+
 
 class ConfigError(RuntimeError):
     """Raised when a required environment variable / API key is missing."""
@@ -29,6 +33,11 @@ def need(name: str) -> str:
 def qwen_client():
     from openai import OpenAI
     return OpenAI(api_key=need("QWEN_API_KEY"), base_url=QWEN_BASE_URL)
+
+
+def llm_client():
+    from openai import OpenAI
+    return OpenAI(api_key=need("LLM_API_KEY"), base_url=LLM_BASE_URL)
 
 
 def nosana_client():
