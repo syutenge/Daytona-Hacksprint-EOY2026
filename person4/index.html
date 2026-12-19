@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Security loop</title>
+<style>
+:root{--bg:#dfe8ee;--sheet:#f7fafc;--ink:#10243b;--soft:#4b6178;--line:#b4c4d1;--leak:#b3124a;--safe:#00695f;--now:#1d4fd7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 Bahnschrift,"DIN Alternate","Segoe UI",system-ui,sans-serif}
+pre,.mono{font-family:"Cascadia Mono",Consolas,Menlo,monospace}
+main{max-width:1440px;margin:auto;padding:22px 32px 32px}
+header{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+h1{font-size:34px;line-height:1.15;margin:0;font-weight:600;flex:1 1 480px;overflow-wrap:anywhere}
+h2{font-size:19px;margin:0 0 8px;font-weight:600}
+#sample{background:#ffd977;padding:4px 12px;font-weight:600}
+button{font:inherit;font-weight:600;padding:9px 18px;border:2px solid var(--ink);background:var(--ink);color:#fff;cursor:pointer}
+button.quiet{background:none;color:var(--ink)}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible{outline:3px solid var(--now);outline-offset:3px}
+ol#track{list-style:none;display:grid;grid-template-columns:repeat(5,1fr);margin:22px 0;padding:0}
+#track li{border-top:6px solid var(--line);padding-top:8px;color:var(--soft)}
+#track li.done{border-color:var(--ink);color:var(--ink)}
+#track li.now{border-color:var(--now);color:var(--now);font-weight:700}
+#compare{display:grid;grid-template-columns:1fr 1fr;background:var(--sheet)}
+.res{padding:20px 24px;border-top:10px solid var(--line);min-height:232px}
+.res+.res{border-left:2px solid var(--bg)}
+.res .big{font-size:46px;line-height:1.1;font-weight:700;margin:2px 0 8px;color:var(--line)}
+.res.leak{border-color:var(--leak)}.res.leak .big{color:var(--leak)}
+.res.safe{border-color:var(--safe)}.res.safe .big{color:var(--safe)}
+.res pre{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px}
+.req{color:var(--soft);font-size:15px}
+#lower{display:grid;grid-template-columns:1fr 1.15fr 1fr;gap:28px;margin-top:24px}
+#lower>section{min-width:0}
+#log{height:270px;overflow:auto;margin:0;padding:0;list-style:none;font-size:15px}
+#log li{padding:5px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#log b{font-weight:600}#log .bad{color:var(--leak)}
+#diff{height:270px;overflow:auto;margin:0;background:var(--ink);color:#dbe6ef;padding:14px 0;font-size:14px;line-height:1.5}
+#diff div{padding:0 16px;white-space:pre-wrap;overflow-wrap:anywhere;min-height:1.5em}
+#diff .add{background:#0c5a50;color:#fff}#diff .del{background:#7d1238;color:#fff}
+.step{margin-bottom:20px}.step p{margin:8px 0 0;font-size:15px;color:var(--soft);overflow-wrap:anywhere}
+.step p.ok{color:var(--safe)}.step p.err{color:var(--leak)}
+@media(max-width:900px){main{padding:16px}#compare,#lower{grid-template-columns:1fr}h1{font-size:26px}#track{font-size:13px}}
+</style></head><body><main>
+<header><h1 id="title" aria-live="polite">Waiting for a run</h1><span id="sample" hidden>Sample run</span>
+<button class="quiet" id="demo">Play sample run</button></header>
+<ol id="track"><li data-p="sandbox">Start sandbox</li><li data-p="find">Find the bug</li><li data-p="exploit">Prove the leak</li><li data-p="patch">Patch it</li><li data-p="retest">Test again</li></ol>
+<div id="compare">
+<section class="res" id="before"><h2>Before the patch</h2><div class="big"></div><div class="req mono"></div><pre></pre></section>
+<section class="res" id="after"><h2>Same request, after the patch</h2><div class="big"></div><div class="req mono"></div><pre></pre></section></div>
+<div id="lower">
+<section><h2>What the agent is doing</h2><ul id="log" tabindex="0"></ul></section>
+<section><h2 id="file">Patch</h2><div id="diff" class="mono" tabindex="0"></div></section>
+<section><h2>Hand it over</h2>
+<div class="step"><button id="nosana">Summarise on Nosana</button><p></p></div>
+<div class="step"><button id="alook">Send to Alook</button><p></p></div></section>
+</div></main>
+<script>
+const $=s=>document.querySelector(s),order=['sandbox','find','exploit','patch','retest'];
+const hints={nosana:'Qwen on a Nosana GPU writes a plain-English summary.',alook:'Posts the finding and patch to your team channel for review.'};
+let phase=-1,confirmed=false;
+function note(id,t,c=''){const p=$('#'+id).parentNode.querySelector('p');p.textContent=t;p.className=c}
+function track(i,all){phase=i;document.querySelectorAll('#track li').forEach((l,n)=>{l.className=all||n<i?'done':n===i?'now':'';n===i&&!all?l.setAttribute('aria-current','step'):l.removeAttribute('aria-current')})}
+function ready(){$('#nosana').disabled=$('#alook').disabled=!confirmed}
+function reset(){confirmed=false;track(-1);$('#title').textContent='Waiting for a run';$('#sample').hidden=true;$('#log').replaceChildren();$('#diff').replaceChildren();$('#file').textContent='Patch';
+ for(const id of['before','after']){const r=$('#'+id);r.className='res';r.querySelector('.big').textContent='Not tested yet';r.querySelector('.req').textContent='';r.querySelector('pre').textContent=''}
+ for(const k in hints)note(k,hints[k]);ready()}
+function log(head,text,bad){const l=document.createElement('li'),b=document.createElement('b');b.textContent=head;l.append(b,head&&text?': ':'',text||'');if(bad)l.className='bad';$('#log').append(l);$('#log').scrollTop=1e9}
+const str=x=>typeof x==='string'?x:x==null?'':JSON.stringify(x);
+const on={
+ reset,
+ run_started(e){reset();$('#title').textContent='Checking '+(e.repo||'the app');$('#sample').hidden=!e.sample},
+ phase(e){const i=order.indexOf(e.phase);if(i>=0)track(i);else log('Unknown phase',e.phase,true)},
+ tool_call(e){log(e.tool||'tool',str(e.detail))},
+ tool_result(e){log(e.ok===false?'Failed':'Result',str(e.detail),e.ok===false)},
+ log(e){log('Note',str(e.detail))},
+ http(e){const r=$('#'+(e.stage==='after'?'after':'before'));r.className='res '+(e.leaked?'leak':'safe');r.querySelector('.big').textContent=e.leaked?'Data leaked':e.stage==='after'?'Blocked':'No leak';r.querySelector('.req').textContent=str(e.request)+'  HTTP '+str(e.status);r.querySelector('pre').textContent=str(e.body).slice(0,700)},
+ verdict(e){if(e.status==='confirmed'){confirmed=true;$('#title').textContent=e.title||'Vulnerability confirmed';log('Confirmed',e.severity?e.severity+' severity':'')}
+  else if(e.status==='fixed'){track(phase,true);log('Fixed','the same request no longer leaks data')}
+  else log('Not fixed',str(e.detail)||'the check did not pass',true);ready()},
+ patch(e){$('#file').textContent='Patch for '+(e.file||'the app');$('#diff').replaceChildren(...str(e.diff).split('\n').map(t=>{const d=document.createElement('div');d.textContent=t;d.className=/^\+(?!\+\+)/.test(t)?'add':/^-(?!--)/.test(t)?'del':'';return d}))},
+ run_finished(){log('Run finished','')},
+ error(e){log('Error',str(e.detail),true)},
+ nosana(e){$('#nosana').disabled=e.status==='working';note('nosana',e.status==='working'?'Waiting for the GPU…':e.status==='done'?e.text:e.detail,e.status==='done'?'ok':e.status==='error'?'err':'')},
+ alook(e){$('#alook').disabled=e.status!=='error';note('alook',e.status==='working'?'Sending…':e.status==='done'?'Sent to Alook as message '+e.seq:e.detail,e.status==='done'?'ok':e.status==='error'?'err':'')}
+};
+for(const id of['demo','nosana','alook'])$('#'+id).onclick=()=>fetch('/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).catch(()=>log('Error','The UI server stopped. Run python server.py again.',true));
+reset();new EventSource('/stream').onmessage=m=>{const e=JSON.parse(m.data);(on[e.type]||(x=>log(x.type,str(x.detail))))(e)};
+</script></body></html>

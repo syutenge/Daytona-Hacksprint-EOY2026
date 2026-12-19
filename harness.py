@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -96,8 +97,8 @@ class PhaseResult:
 
 
 def print_event(event: dict) -> None:
-    kind = event.pop("event")
-    print(f"[{kind}] " + json.dumps(event, ensure_ascii=False)[:300])
+    data = {k: v for k, v in event.items() if k != "event"}
+    print(f"[{event['event']}] " + json.dumps(data, ensure_ascii=False)[:300])
 
 
 class Agent:
@@ -250,12 +251,38 @@ def _assistant_entry(msg) -> dict:
 
 # --- Ground truth: the harness, not the model, judges the exploit ---
 
+def as_attacker(exploit: dict, target: Target) -> dict | None:
+    """The model's exploit, always sent with the attacker's own login.
+
+    Returns None if it still uses the victim's login some other way: a victim reading
+    their own data is not a leak.
+    """
+    headers = {k: v for k, v in (exploit.get("headers") or {}).items() if k.lower() != "authorization"}
+    request = {"method": exploit["method"], "path": exploit["path"],
+               "headers": {**headers, **target.attacker_headers}, "body": exploit.get("body")}
+    text = urllib.parse.unquote(json.dumps(request))
+    return None if any(secret in text for secret in target.victim_secrets) else request
+
+
 def replay(sandbox: Sandbox, exploit: dict) -> HttpResult:
-    return sandbox.http_request(exploit["method"], exploit["path"], exploit.get("headers"), exploit.get("body"))
+    try:
+        return sandbox.http_request(exploit["method"], exploit["path"], exploit.get("headers"), exploit.get("body"))
+    except Exception as e:  # e.g. an external URL, or the app died: never counts as a leak
+        return HttpResult(0, f"{type(e).__name__}: {e}")
 
 
 def leaked(result: HttpResult, target: Target) -> bool:
     return result.status == 200 and target.victim_marker in result.body
+
+
+def broken_access(sandbox: Sandbox, target: Target) -> list[str]:
+    """Normal use that no longer works. A patch that locks everyone out is not a fix."""
+    problems = []
+    for check in target.access_checks:
+        result = replay(sandbox, {"method": "GET", "path": check.path, "headers": check.headers})
+        if result.status != 200 or check.marker not in result.body:
+            problems.append(f"{check.name}: HTTP {result.status}")
+    return problems
 
 
 # --- The outer loop for one finding ---
@@ -265,58 +292,97 @@ def run_loop(client, model: str, sandbox_factory: Callable[[], Sandbox], target:
     """find -> prove -> fix -> re-test. Returns a finding record; confirmed/fixed are set by the harness only."""
     emit = lambda kind, **data: on_event({"event": kind, **data})
     record = {"target": target.name, "model": model, "confirmed": False, "fixed": False}
+    emit("run_start", target=target.name)
+    try:
+        _run_stages(record, client, model, sandbox_factory, target, budget, on_event, emit)
+    except Exception as e:
+        record["stage"] = f"stopped by an error: {type(e).__name__}: {e}"
+        emit("run_error", detail=record["stage"])
+        raise
+    finally:
+        emit("run_end", stage=record.get("stage", "stopped"), confirmed=record["confirmed"], fixed=record["fixed"])
+    return record
 
+
+def _run_stages(record: dict, client, model: str, sandbox_factory: Callable[[], Sandbox], target: Target,
+                budget: Budget | None, on_event: Callable[[dict], None], emit: Callable) -> None:
+    emit("sandbox_start", stage="before")
     sandbox = sandbox_factory()
     try:
         if not sandbox.start_app():
-            record["stage"] = "app would not start"
-            return record
+            record["stage"] = f"app would not start {getattr(sandbox, 'last_error', '')}".strip()
+            return
+        problems = broken_access(sandbox, target)
+        if problems:
+            record["stage"] = "app does not work before any patch: " + "; ".join(problems)
+            return
+        emit("app_ready", stage="before")
         agent = Agent(client, model, sandbox, target, budget, on_event)
 
         found = agent.run_phase("find")
         record["find"] = found.report
         if found.status != "found":
             record["stage"] = f"find gave up: {found.reason}"
-            return record
+            return
 
         ctx = {k: found.report.get(k, "?") for k in ("title", "file", "route", "hypothesis")}
         proved = agent.run_phase("prove", **ctx)
         exploit = proved.report.get("exploit")
         if proved.status != "found" or not exploit:
             record["stage"] = f"prove gave up: {proved.reason}"
-            return record
+            return
+        if not isinstance(exploit, dict) or not exploit.get("method") or not exploit.get("path"):
+            record["stage"] = "the reported exploit was incomplete: finding dropped"
+            return
+        exploit = as_attacker(exploit, target)
+        if exploit is None:
+            record["stage"] = "exploit used the victim's own login: finding dropped"
+            return
         before = replay(sandbox, exploit)
         record.update(exploit=exploit, impact=proved.report.get("impact", ""),
                       before={"status": before.status, "body": before.body[:1000]},
                       confirmed=leaked(before, target))
-        emit("verdict", stage="before", status=before.status, leaked=record["confirmed"])
+        request = f"{exploit['method']} {exploit['path']}"
+        emit("verdict", stage="before", status=before.status, leaked=record["confirmed"], request=request,
+             body=before.body[:1000], title=ctx["title"], severity=found.report.get("severity", ""))
         if not record["confirmed"]:
             record["stage"] = "exploit did not leak data: finding dropped"
-            return record
+            return
 
         fixed = agent.run_phase("fix", **ctx, exploit=json.dumps(exploit))
         record["fix"] = fixed.report
         record["diff"] = agent.diff()
         if fixed.status != "found" or not agent.originals:
             record["stage"] = f"fix gave up: {fixed.reason or 'no patch applied'}"
-            return record
+            return
         patched = agent.patched_files()
+        emit("patch", file=", ".join(patched), diff=record["diff"])
     finally:
         sandbox.close()
 
     # Re-test in a clean sandbox: fresh copy + only the patched files, then the same exploit again.
+    emit("sandbox_start", stage="after")
     fresh = sandbox_factory()
     try:
         for path, content in patched.items():
             fresh.write_file(path, content)
         if not fresh.start_app():
-            record["stage"] = "patched app would not start"
-            return record
+            record["stage"] = f"patched app would not start {getattr(fresh, 'last_error', '')}".strip()
+            return
+        emit("app_ready", stage="after")
         after = replay(fresh, exploit)
+        still_leaks = leaked(after, target)
+        problems = broken_access(fresh, target)
         record["after"] = {"status": after.status, "body": after.body[:1000]}
-        record["fixed"] = not leaked(after, target)
-        emit("verdict", stage="after", status=after.status, leaked=not record["fixed"])
-        record["stage"] = "fixed" if record["fixed"] else "patch did not block the exploit"
-        return record
+        record["broken"] = problems
+        record["fixed"] = after.status != 0 and not still_leaks and not problems
+        if still_leaks:
+            record["stage"] = "patch did not block the exploit"
+        elif not record["fixed"]:
+            record["stage"] = "patch broke the app: " + ("; ".join(problems) or after.body)
+        else:
+            record["stage"] = "fixed"
+        emit("verdict", stage="after", status=after.status, leaked=still_leaks, fixed=record["fixed"],
+             request=request, body=after.body[:1000], detail=record["stage"])
     finally:
         fresh.close()
