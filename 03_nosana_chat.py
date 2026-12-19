@@ -7,10 +7,15 @@ Run: python 03_nosana_chat.py "Explain GPUs to a 10-year-old"
 """
 import sys
 
-from common import NOSANA_MODEL, ask, need, nosana_client
+from common import NOSANA_MODEL, ConfigError, ask, need, nosana_client
 
-need("NOSANA_MODEL")
+try:
+    need("NOSANA_MODEL")
+    client = nosana_client()
+except ConfigError as exc:
+    sys.exit(f"\n{exc}\n")
+
 question = " ".join(sys.argv[1:]) or "Say hello in three languages."
 
 print(f"Asking {NOSANA_MODEL} on Nosana...\n")
-print(ask(nosana_client(), NOSANA_MODEL, question))
+print(ask(client, NOSANA_MODEL, question))

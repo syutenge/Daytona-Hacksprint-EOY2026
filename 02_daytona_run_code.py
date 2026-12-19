@@ -2,7 +2,9 @@
 
 Run: python 02_daytona_run_code.py
 """
-from common import daytona_client
+import sys
+
+from common import ConfigError, daytona_client
 
 code = """
 import platform
@@ -11,7 +13,10 @@ print("Running on:", platform.platform())
 print("2 + 2 =", 2 + 2)
 """
 
-daytona = daytona_client()
+try:
+    daytona = daytona_client()
+except ConfigError as exc:
+    sys.exit(f"\n{exc}\n")
 print("Creating sandbox (takes a few seconds)...")
 sandbox = daytona.v0.create()
 try:
