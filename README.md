@@ -17,6 +17,8 @@ Built for the Daytona HackSprint, December 2026.
 
 Our code, not the model, decides whether an exploit succeeded by checking the HTTP response.
 
+The full plan, with agent design, build phases and demo notes, is in [docs/SPEC.md](docs/SPEC.md).
+
 **MVP:** one seeded repo, one broken-access-control bug, the full loop, and a before/after in the terminal.
 
 ## Sponsor tools
@@ -50,7 +52,7 @@ Paste your keys into `.env`, then run the checks in order:
 | `python 02_daytona_run_code.py` | Daytona can create, use and delete a sandbox |
 | `python 03_nosana_chat.py` | Nosana answers (optional for the MVP) |
 
-Alook runs locally and needs Node.js 20.9 or newer: `npx @alook/app onboard`.
+Alook runs locally instead of using a key: see [04_alook.md](04_alook.md).
 
 ## Troubleshooting
 
