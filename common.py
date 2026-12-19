@@ -3,7 +3,6 @@
 You should not need to edit this file. Put your keys in .env instead.
 """
 import os
-import sys
 
 from dotenv import load_dotenv
 
@@ -15,11 +14,15 @@ NOSANA_BASE_URL = os.getenv("NOSANA_BASE_URL", "https://inference.nosana.com/v1"
 NOSANA_MODEL = os.getenv("NOSANA_MODEL", "")
 
 
+class ConfigError(RuntimeError):
+    """Raised when a required environment variable / API key is missing."""
+
+
 def need(name: str) -> str:
-    """Return an env var, or stop with a friendly message if it is missing."""
+    """Return an env var, or raise ConfigError with a friendly message if missing."""
     value = os.getenv(name, "").strip()
     if not value or value.startswith("paste-"):
-        sys.exit(f"\n[missing] {name} is not set. Open .env and paste your key after {name}=\n")
+        raise ConfigError(f"[missing] {name} is not set. Open .env and paste your key after {name}=")
     return value
 
 
@@ -44,4 +47,4 @@ def ask(client, model: str, prompt: str, system: str = "You are a helpful assist
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
     )
-    return reply.choices[0].message.content
+    return reply.choices[0].message.content or ""
