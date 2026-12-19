@@ -190,7 +190,7 @@ Phases with a **gate** each — don’t start a phase until the previous gate pa
 | Frontend | React + WebSocket/SSE | Live dashboard showing sandboxes working and findings landing |
 | Targets | OWASP Juice Shop, DVWA, or a user repo | Deliberately vulnerable apps = reliable demo |
 
-**How Qwen and Daytona split the work:** Daytona is the hands — it runs the code, the exploits, and the patches in isolation. Qwen is the brain — it decides what to probe, writes the exploit and the patch, judges whether the exploit worked, and ranks severity. Keep that separation clean in the pitch; it makes both sponsors' roles obvious.
+**How Qwen and Daytona split the work:** Daytona is the hands — it runs the code, the exploits, and the patches in isolation. Qwen is the brain — it decides what to probe, writes the exploit and the patch, and ranks severity (while the deterministic harness verifies from the HTTP response whether the exploit actually succeeded). Keep that separation clean in the pitch; it makes both sponsors' roles obvious.
 
 ## Libraries, install, and licensing
 

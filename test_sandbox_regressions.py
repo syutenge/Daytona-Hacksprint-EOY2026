@@ -109,6 +109,12 @@ class LocalSandboxTests(unittest.TestCase):
         self.assertTrue(self.sb.apply_patch(DIFF.replace("-1,3 +1,3", "-1,9 +1,9"))["applied"])
         self.assertEqual(self.sb.read_file("app/main.py"), "a = 1\nb = 20\nc = 3\n")
 
+    def test_patch_without_prefixes_uses_the_right_folder(self):
+        self.assertTrue(self.sb.apply_patch(DIFF.replace("a/app", "app").replace("b/app", "app"))["applied"])
+        self.assertTrue(self.sb.apply_patch("--- /dev/null\n+++ app/new.py\n@@ -0,0 +1 @@\n+x = 1\n")["applied"])
+        self.assertFalse(self.sb.apply_patch("--- /dev/null\n+++ b/app/new.py\n@@ -0,0 +1 @@\n+x = 2\n")["applied"])
+        self.assertEqual(self.sb.list_files(), ["app/main.py", "app/new.py"])
+
     def test_empty_patch_is_not_reported_as_applied(self):
         for diff in ("", "\n  \n"):
             self.assertFalse(call(self.sb, "apply_patch", diff=diff)["applied"])
@@ -192,9 +198,11 @@ class RequestTests(unittest.TestCase):
         return _prepare_http_spec("POST", path, None, body, 8000, 10)
 
     def test_only_the_target_app_can_be_reached(self):
-        for url in ("https://example.com/a", "HTTP://example.com/a", "http://127.0.0.1@example.com/", "file:///etc/passwd"):
+        for url in ("https://example.com/a", "HTTP://example.com/a", "http://127.0.0.1@example.com/", "file:///etc/passwd", "//example.com/a"):
             with self.assertRaises(ValueError):
                 self.spec(url)
+        redirect = "/go?next=http://example.com"  # a URL inside a parameter is a normal test input
+        self.assertEqual(self.spec(redirect)["url"], "http://127.0.0.1:8000" + redirect)
         self.assertEqual(self.spec("http://localhost:8000/a")["url"], "http://localhost:8000/a")
 
     def test_body_formats(self):

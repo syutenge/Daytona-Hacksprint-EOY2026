@@ -20,4 +20,4 @@ Sign up at alook.ai and use the code from the Alook credits slide (1 month of th
 
 * Make a planner agent and a reviewer agent. Let them split your project into tasks.
 * Ask an agent to write the Python, then run it safely with Daytona (`02_daytona_run_code.py`).
-* Use the combo script (`05_combo_code_runner.py`) as a tool your agents call.
+* Run the end-to-end sandbox smoke test (`python test_sandbox.py --local` or `python test_sandbox.py`) to verify the sandbox layer.

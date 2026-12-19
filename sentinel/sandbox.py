@@ -44,9 +44,14 @@ EventCallback = Callable[[dict[str, Any]], None]
 _MAX_TOOL_TIMEOUT = 60
 _MAX_GREP_RESULTS = 200
 
-# Files/dirs never copied into a sandbox when uploading from a local folder.
+# Files/dirs never copied into a sandbox when uploading from a local folder,
+# and skipped by list_files / grep in both DaytonaSandbox and LocalFakeSandbox.
 _IGNORED_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache"}
 _IGNORED_FILES = {".env", ".DS_Store"}
+
+# Prefix printed before JSON payloads from in-sandbox helper scripts so any
+# incidental stdout/stderr noise does not break JSON decoding.
+_JSON_MARKER = "__SENTINEL_JSON__:"
 
 # Tiny stdlib Python helper executed inside a sandbox to perform HTTP requests
 # without requiring curl, httpx, or external network access.
@@ -97,7 +102,27 @@ except Exception as exc:
         "error": f"{type(exc).__name__}: {exc}",
     }
 
-print(json.dumps(out))
+print("__SENTINEL_JSON__:" + json.dumps(out))
+""".strip()
+
+_IN_SANDBOX_LIST_SCRIPT = r"""
+import base64, json, os, sys
+
+spec = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+root = spec["root"]
+base = spec["base"]
+skip_dirs = set(spec.get("skip_dirs") or [])
+skip_files = set(spec.get("skip_files") or [])
+
+out = []
+for dp, dns, fns in os.walk(root):
+    dns[:] = sorted(d for d in dns if d not in skip_dirs)
+    for fn in sorted(fns):
+        if fn in skip_files or fn == ".env" or (fn.startswith(".env.") and fn != ".env.example"):
+            continue
+        out.append(os.path.relpath(os.path.join(dp, fn), base).replace(os.sep, "/"))
+
+print("__SENTINEL_JSON__:" + json.dumps(out))
 """.strip()
 
 _IN_SANDBOX_GREP_SCRIPT = r"""
@@ -108,7 +133,8 @@ root = spec["root"]
 base = spec["base"]
 pattern = spec["pattern"]
 max_results = int(spec.get("max_results", 50))
-skip = {".git", ".venv", "venv", "__pycache__", "node_modules"}
+skip_dirs = set(spec.get("skip_dirs") or [])
+skip_files = set(spec.get("skip_files") or [])
 
 try:
     rx = re.compile(pattern)
@@ -123,15 +149,19 @@ def clip(text, start, limit=500):
     return ("..." if begin else "") + text[begin:begin + limit] + "..."
 
 
+def skipped(name):
+    return name in skip_files or name == ".env" or (name.startswith(".env.") and name != ".env.example")
+
+
 matches = []
 if os.path.isfile(root):
-    files = [(root, os.path.relpath(root, base))]
+    files = [] if skipped(os.path.basename(root)) else [(root, os.path.relpath(root, base))]
 else:
     files = []
     for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(d for d in dns if d not in skip)
+        dns[:] = sorted(d for d in dns if d not in skip_dirs)
         for fn in sorted(fns):
-            if fn == ".env" or (fn.startswith(".env.") and fn != ".env.example"):
+            if skipped(fn):
                 continue
             full = os.path.join(dp, fn)
             files.append((full, os.path.relpath(full, base)))
@@ -145,12 +175,12 @@ for full, rel in files:
                     text = clip(line.rstrip("\r\n"), hit.start())
                     matches.append({"file": rel.replace(os.sep, "/"), "line": lineno, "text": text})
                     if len(matches) >= max_results:
-                        print(json.dumps(matches))
+                        print("__SENTINEL_JSON__:" + json.dumps(matches))
                         sys.exit(0)
     except OSError:
         continue
 
-print(json.dumps(matches))
+print("__SENTINEL_JSON__:" + json.dumps(matches))
 """.strip()
 
 
@@ -442,16 +472,21 @@ def dispatch_sandbox_tool(
     error feedback so the model can self-correct (per docs/SPEC.md L162).
     """
     try:
-        args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+        parsed_args = json.loads(arguments) if isinstance(arguments, str) else arguments
     except json.JSONDecodeError as exc:
         return json.dumps({"error": f"Invalid JSON tool arguments: {exc}"})
 
+    args: dict[str, Any] = {} if parsed_args is None else parsed_args
+    if not isinstance(args, dict):
+        return json.dumps({"error": f"Tool arguments must be a JSON object, got {type(args).__name__}"})
+
     try:
         if name == "list_files":
-            files, omitted = _limit_items(sandbox.list_files(args.get("path", ".")), max_output_chars)
+            found = sandbox.list_files(args.get("path", "."))
+            files, omitted = _limit_items(found, max_output_chars)
             result: Any = {"files": files}
             if omitted:
-                result["omitted"] = omitted
+                result.update(truncated=True, total_files=len(found))
         elif name == "grep":
             found = sandbox.grep(
                 args["pattern"],
@@ -461,7 +496,7 @@ def dispatch_sandbox_tool(
             matches, omitted = _limit_items(found, max_output_chars)
             result = {"matches": matches}
             if omitted:
-                result["omitted"] = omitted
+                result.update(truncated=True, total_matches=len(found))
         elif name == "read_file":
             result = _read_file_tool(sandbox, args, max_output_chars)
         elif name == "write_file":
@@ -566,14 +601,35 @@ def open_patched_sandbox(
         yield sb
 
 
+def _is_secret_filename(filename: str) -> bool:
+    filename = filename.lower()  # Windows ignores case
+    return filename == ".env" or (filename.startswith(".env.") and filename != ".env.example")
+
+
 def _should_skip_file(rel_parts: tuple[str, ...], filename: str) -> bool:
     if any(part in _IGNORED_DIRS for part in rel_parts):
         return True
-    if filename in _IGNORED_FILES:
-        return True
-    if filename.startswith(".env.") and filename != ".env.example":
+    if filename in _IGNORED_FILES or _is_secret_filename(filename):
         return True
     return False
+
+
+def _extract_marked_json(raw: str) -> Any:
+    """Extract the JSON payload after _JSON_MARKER from stdout/stderr output."""
+    for line in reversed(raw.splitlines()):
+        idx = line.find(_JSON_MARKER)
+        if idx != -1:
+            return json.loads(line[idx + len(_JSON_MARKER) :])
+    raise json.JSONDecodeError("Missing JSON marker in helper output", raw, 0)
+
+
+def _pkill_pattern(command: str) -> str | None:
+    """Build a regex for `pkill -f` that will not match its own shell command."""
+    text = command.strip()
+    for i, ch in enumerate(text):
+        if ch.isalnum():
+            return f"{re.escape(text[:i])}[{ch}]{re.escape(text[i + 1:])}"
+    return None
 
 
 def _prepare_http_spec(
@@ -599,7 +655,8 @@ def _prepare_http_spec(
     if is_json and not any(k.lower() == "content-type" for k in req_headers):
         req_headers["Content-Type"] = "application/json"
 
-    if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", path):
+    path = path.strip()
+    if path.startswith("//") or re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", path):
         parts = urllib.parse.urlsplit(path)
         if parts.scheme.lower() != "http" or parts.hostname not in ("127.0.0.1", "localhost"):
             raise ValueError("http_request only reaches the target app: use a path such as /api/orders/1.")
@@ -624,17 +681,31 @@ def _normalize_diff_text(diff: str) -> str:
     return text
 
 
+def _diff_headers(diff: str) -> list[tuple[str, str]]:
+    """The (old, new) file names in a unified diff, exactly as written."""
+    lines = diff.splitlines()
+    return [
+        (old[4:].split("\t")[0].strip(), new[4:].split("\t")[0].strip())
+        for old, new in zip(lines, lines[1:])
+        if old.startswith("--- ") and new.startswith("+++ ")
+    ]
+
+
+def _strip_level(diff: str) -> int:
+    """1 for the usual a/ and b/ prefixes, 0 for plain paths (common from LLMs).
+
+    Chosen up front: trying both could create a new file in the wrong folder.
+    """
+    prefixed = all(
+        old.startswith(("a/", "/dev/null")) and new.startswith(("b/", "/dev/null")) for old, new in _diff_headers(diff)
+    )
+    return 1 if prefixed else 0
+
+
 def _changed_paths(diff: str) -> list[str]:
     """Paths a unified diff creates or modifies, relative to the repo root."""
-    paths: list[str] = []
-    previous = ""
-    for line in diff.splitlines():
-        if line.startswith("+++ ") and previous.startswith("--- "):
-            name = line[4:].split("\t")[0].strip()
-            if name != "/dev/null":
-                paths.append(name.split("/", 1)[-1])  # same as -p1: drops the b/ prefix
-        previous = line
-    return paths
+    strip = _strip_level(diff)
+    return [new.split("/", strip)[-1] for _, new in _diff_headers(diff) if new != "/dev/null"]
 
 
 def _check_changed_files(sandbox: SandboxProtocol, changed: list[str]) -> dict[str, Any]:
@@ -643,17 +714,18 @@ def _check_changed_files(sandbox: SandboxProtocol, changed: list[str]) -> dict[s
     return sandbox.check_syntax(sorted(names & existing))
 
 
-def _apply_diff(run: Callable[[list[str]], dict[str, Any]], patch_path: str) -> dict[str, Any]:
+def _apply_diff(run: Callable[[list[str]], dict[str, Any]], patch_path: str, strip: int) -> dict[str, Any]:
     """Apply a patch file completely or not at all."""
-    git = ["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn"]
-    patch = ["patch", "-p1", "--forward", "--batch", "--no-backup-if-mismatch"]
+    git = ["git", "-c", "core.autocrlf=false", "apply", f"-p{strip}", "--whitespace=nowarn"]
+    patch = ["patch", f"-p{strip}", "--forward", "--batch", "--no-backup-if-mismatch"]
+    suffix = "" if strip == 1 else f" -p{strip}"
     errors: list[str] = []
 
     # git apply is all-or-nothing. --recount accepts wrong line counts in @@ headers,
     # which models often produce.
     for method, command in (
-        ("git apply", [*git, patch_path]),
-        ("git apply --recount", [*git, "--recount", patch_path]),
+        (f"git apply{suffix}", [*git, patch_path]),
+        (f"git apply{suffix} --recount", [*git, "--recount", patch_path]),
     ):
         res = run(command)
         if res["exit_code"] == 0:
@@ -665,8 +737,8 @@ def _apply_diff(run: Callable[[list[str]], dict[str, Any]], patch_path: str) -> 
     if res["exit_code"] == 0:
         res = run([*patch, "-i", patch_path])
     if res["exit_code"] == 0:
-        return {"applied": True, "method": "patch -p1", "output": res["output"].strip()}
-    errors.append(f"patch -p1 failed:\n{res['output'].strip()}")
+        return {"applied": True, "method": f"patch -p{strip}", "output": res["output"].strip()}
+    errors.append(f"patch -p{strip} failed:\n{res['output'].strip()}")
     return {"applied": False, "method": "none", "output": "\n".join(errors)}
 
 
@@ -731,9 +803,14 @@ class DaytonaSandbox:
         _emit_event(self._on_event, {"type": event_type, "sandbox_id": getattr(self, "id", None), **data})
 
     def _resolve_path(self, path: str) -> str:
+        root = posixpath.normpath(self.workdir)
         if path.startswith("/"):
-            return posixpath.normpath(path)
-        return posixpath.normpath(posixpath.join(self.workdir, path))
+            resolved = posixpath.normpath(path)
+        else:
+            resolved = posixpath.normpath(posixpath.join(root, path))
+        if resolved != root and not resolved.startswith(root + "/"):
+            raise ValueError(f"Path escapes sandbox workdir ({root}): {path}")
+        return resolved
 
     def load_repo(
         self,
@@ -750,7 +827,12 @@ class DaytonaSandbox:
         if not repo_url and not local_dir:
             raise ValueError("Provide at least one of repo_url or local_dir.")
 
-        self.run_cmd(f"rm -rf {shlex.quote(self.workdir)} && mkdir -p {shlex.quote(self.workdir)}", cwd="/")
+        prep = self.run_cmd(
+            f"rm -rf {shlex.quote(self.workdir)} && mkdir -p {shlex.quote(self.workdir)}",
+            cwd="/",
+        )
+        if prep["exit_code"] != 0:
+            raise RuntimeError(f"Failed to prepare sandbox workdir {self.workdir}: {prep['output']}")
 
         if repo_url:
             try:
@@ -784,7 +866,9 @@ class DaytonaSandbox:
             uploads.append(FileUpload(source=_read_source_file(file_path), destination=dst))
 
         mkdir_cmd = "mkdir -p " + " ".join(shlex.quote(d) for d in sorted(subdirs))
-        self.run_cmd(mkdir_cmd, cwd="/")
+        mkdir_res = self.run_cmd(mkdir_cmd, cwd="/")
+        if mkdir_res["exit_code"] != 0:
+            raise RuntimeError(f"Failed to create directories in sandbox: {mkdir_res['output']}")
         if uploads:
             self._sandbox.fs.upload_files(uploads)
 
@@ -796,25 +880,34 @@ class DaytonaSandbox:
 
     def list_files(self, path: str = ".") -> list[str]:
         target_dir = self._resolve_path(path)
-        py = (
-            "import json, os, sys; root, base = sys.argv[1:3]; "
-            "skip = {'.git', '.venv', 'venv', '__pycache__', 'node_modules'}; "
-            "out = []\n"
-            "for dp, dns, fns in os.walk(root):\n"
-            "    dns[:] = sorted(d for d in dns if d not in skip)\n"
-            "    for fn in sorted(fns):\n"
-            "        if fn == '.env' or fn.startswith('.env.') and fn != '.env.example': continue\n"
-            "        out.append(os.path.relpath(os.path.join(dp, fn), base).replace(os.sep, '/'))\n"
-            "print(json.dumps(out))"
+        spec = {
+            "root": target_dir,
+            "base": self.workdir,
+            "skip_dirs": sorted(_IGNORED_DIRS),
+            "skip_files": sorted(_IGNORED_FILES),
+        }
+        encoded = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+        res = self.run_cmd(
+            f"python3 -c {shlex.quote(_IN_SANDBOX_LIST_SCRIPT)} {shlex.quote(encoded)}",
+            cwd="/",
         )
-        res = self.run_cmd(shlex.join(["python3", "-c", py, target_dir, self.workdir]), cwd="/")
         if res["exit_code"] != 0:
             raise RuntimeError(f"list_files failed for {target_dir}: {res['output']}")
-        return json.loads(res["output"].strip() or "[]")
+        try:
+            return _extract_marked_json(res["output"])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"list_files returned non-JSON output: {res['output']}") from exc
 
     def grep(self, pattern: str, path: str = ".", max_results: int = 50) -> list[dict[str, Any]]:
         target_path = self._resolve_path(path)
-        spec = {"root": target_path, "base": self.workdir, "pattern": pattern, "max_results": max_results}
+        spec = {
+            "root": target_path,
+            "base": self.workdir,
+            "pattern": pattern,
+            "max_results": max_results,
+            "skip_dirs": sorted(_IGNORED_DIRS),
+            "skip_files": sorted(_IGNORED_FILES),
+        }
         encoded = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
         res = self.run_cmd(
             f"python3 -c {shlex.quote(_IN_SANDBOX_GREP_SCRIPT)} {shlex.quote(encoded)}",
@@ -822,10 +915,15 @@ class DaytonaSandbox:
         )
         if res["exit_code"] != 0:
             raise RuntimeError(f"grep failed: {res['output']}")
-        return json.loads(res["output"].strip() or "[]")
+        try:
+            return _extract_marked_json(res["output"])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"grep returned non-JSON output: {res['output']}") from exc
 
     def read_file(self, path: str) -> str:
         full_path = self._resolve_path(path)
+        if _is_secret_filename(posixpath.basename(full_path)):
+            raise PermissionError(f"Reading secret file is blocked: {path}")
         raw = self._sandbox.fs.download_file(full_path)
         if raw is None:
             raise FileNotFoundError(f"File not found in sandbox: {full_path}")
@@ -834,7 +932,9 @@ class DaytonaSandbox:
     def write_file(self, path: str, content: str) -> None:
         full_path = self._resolve_path(path)
         parent = posixpath.dirname(full_path)
-        self.run_cmd(f"mkdir -p {shlex.quote(parent)}", cwd="/")
+        mk = self.run_cmd(f"mkdir -p {shlex.quote(parent)}", cwd="/")
+        if mk["exit_code"] != 0:
+            raise RuntimeError(f"Failed to create parent directory {parent}: {mk['output']}")
         self._sandbox.fs.upload_file(content.encode("utf-8"), full_path)
         self._emit("file_written", {"path": path, "bytes": len(content.encode("utf-8"))})
 
@@ -844,7 +944,7 @@ class DaytonaSandbox:
             return dict(_EMPTY_PATCH)
         patch_path = "/tmp/sentinel_patch.diff"
         self._sandbox.fs.upload_file(_normalize_diff_text(diff).encode("utf-8"), patch_path)
-        result = _apply_diff(lambda argv: self.run_cmd(shlex.join(argv), cwd=self.workdir), patch_path)
+        result = _apply_diff(lambda argv: self.run_cmd(shlex.join(argv), cwd=self.workdir), patch_path, _strip_level(diff))
         self._emit("patch_applied", {"applied": result["applied"], "method": result["method"]})
         return result
 
@@ -889,11 +989,12 @@ class DaytonaSandbox:
             self._app_session_id = None
             self._app_cmd_id = None
         if self._app_command:
-            kill_cmd = (
-                f"fuser -k {self._app_port}/tcp 2>/dev/null || "
-                f"pkill -f {shlex.quote(self._app_command)} 2>/dev/null || true"
-            )
-            self.run_cmd(kill_cmd, cwd="/", timeout=10)
+            parts = [f"fuser -k {self._app_port}/tcp 2>/dev/null"]
+            pat = _pkill_pattern(self._app_command)
+            if pat:
+                parts.append(f"pkill -f {shlex.quote(pat)} 2>/dev/null")
+            parts.append("true")
+            self.run_cmd(" || ".join(parts), cwd="/", timeout=10)
 
     def start_app(
         self,
@@ -906,7 +1007,7 @@ class DaytonaSandbox:
         self._stop_app()
         # An old server still answering here would pass for the new one.
         free_by = time.monotonic() + 5
-        while self.http_request("GET", health_path, port=port, timeout=3).get("status", 0):
+        while self._http_request("GET", health_path, port=port, timeout=3, emit_event=False).get("status", 0):
             if time.monotonic() > free_by:
                 raise RuntimeError(f"Port {port} is already in use by another process in the sandbox.")
             time.sleep(0.5)
@@ -931,7 +1032,14 @@ class DaytonaSandbox:
         deadline = time.monotonic() + startup_timeout
         last_probe: dict[str, Any] = {}
         while time.monotonic() < deadline:
-            last_probe = self.http_request("GET", health_path, port=port, timeout=3)
+            if self._app_cmd_id:
+                try:
+                    cmd_status = self._sandbox.process.get_session_command(session_id, self._app_cmd_id)
+                    if getattr(cmd_status, "exit_code", None) is not None:
+                        break
+                except Exception:
+                    pass
+            last_probe = self._http_request("GET", health_path, port=port, timeout=3, emit_event=False)
             if 100 <= last_probe["status"] < 500:
                 self._emit(
                     "app_started",
@@ -941,6 +1049,7 @@ class DaytonaSandbox:
             time.sleep(0.5)
 
         logs = self.app_logs()
+        self._stop_app()
         raise RuntimeError(
             f"Target app did not become ready on port {port} ({health_path}) within "
             f"{startup_timeout}s.\nLast probe: {last_probe}\nApp logs:\n{logs}"
@@ -970,6 +1079,38 @@ class DaytonaSandbox:
         except Exception as exc:
             return f"<unable to fetch logs: {exc}>"
 
+    def _http_request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        port: int | None = None,
+        timeout: int = 10,
+        emit_event: bool = True,
+    ) -> dict[str, Any]:
+        target_port = port if port is not None else self._app_port
+        spec = _prepare_http_spec(method, path, headers, body, target_port, timeout)
+        encoded = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+        cmd = f"python3 -c {shlex.quote(_IN_SANDBOX_HTTP_SCRIPT)} {shlex.quote(encoded)}"
+        res = self.run_cmd(cmd, cwd="/", timeout=timeout + 10)
+        raw = res["output"].strip()
+        try:
+            parsed = _extract_marked_json(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {
+                "status": 0,
+                "headers": {},
+                "body": raw,
+                "error": f"Non-JSON response from in-sandbox HTTP helper (exit={res['exit_code']})",
+            }
+        if emit_event:
+            self._emit(
+                "http_request",
+                {"method": spec["method"], "path": path, "status": parsed.get("status", 0)},
+            )
+        return parsed
+
     def http_request(
         self,
         method: str,
@@ -980,26 +1121,7 @@ class DaytonaSandbox:
         timeout: int = 10,
     ) -> dict[str, Any]:
         """Run an HTTP request *inside* the sandbox against localhost:<port>."""
-        target_port = port if port is not None else self._app_port
-        spec = _prepare_http_spec(method, path, headers, body, target_port, timeout)
-        encoded = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
-        cmd = f"python3 -c {shlex.quote(_IN_SANDBOX_HTTP_SCRIPT)} {shlex.quote(encoded)}"
-        res = self.run_cmd(cmd, cwd="/", timeout=timeout + 10)
-        raw = res["output"].strip()
-        try:
-            parsed = json.loads(raw.splitlines()[-1]) if raw else {}
-        except json.JSONDecodeError:
-            parsed = {
-                "status": 0,
-                "headers": {},
-                "body": raw,
-                "error": f"Non-JSON response from in-sandbox HTTP helper (exit={res['exit_code']})",
-            }
-        self._emit(
-            "http_request",
-            {"method": spec["method"], "path": path, "status": parsed.get("status", 0)},
-        )
-        return parsed
+        return self._http_request(method, path, headers=headers, body=body, port=port, timeout=timeout)
 
     def close(self) -> None:
         if self._closed:
@@ -1121,28 +1243,39 @@ class LocalFakeSandbox:
         shutil.rmtree(self.workdir, ignore_errors=True)
         os.makedirs(self.workdir, exist_ok=True)
 
-        if local_dir:
-            src_root = Path(local_dir).resolve()
-            for file_path in sorted(src_root.rglob("*")):
-                if not file_path.is_file():
-                    continue
-                rel = file_path.relative_to(src_root)
-                if _should_skip_file(rel.parts[:-1], file_path.name):
-                    continue
-                dst = Path(self.workdir) / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(_read_source_file(file_path))
-                shutil.copymode(file_path, dst)
-            self._emit("repo_loaded", {"source": "local_copy", "workdir": self.workdir})
-            return self.workdir
+        if repo_url:
+            cmd = ["git", "-c", "core.autocrlf=false", "clone"]
+            if branch:
+                cmd += ["-b", branch]
+            cmd += [repo_url, self.workdir]
+            self._emit("repo_cloning", {"repo_url": repo_url, "branch": branch})
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self._emit("repo_loaded", {"source": "git", "repo_url": repo_url, "workdir": self.workdir})
+                return self.workdir
+            except (OSError, subprocess.CalledProcessError) as exc:
+                detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+                self._emit("repo_clone_failed", {"repo_url": repo_url, "error": detail})
+                if not local_dir:
+                    raise RuntimeError(f"git clone failed in LocalFakeSandbox: {detail}") from exc
+                shutil.rmtree(self.workdir, ignore_errors=True)
+                os.makedirs(self.workdir, exist_ok=True)
 
-        assert repo_url is not None
-        cmd = ["git", "-c", "core.autocrlf=false", "clone"]
-        if branch:
-            cmd += ["-b", branch]
-        cmd += [repo_url, self.workdir]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
-        self._emit("repo_loaded", {"source": "git", "repo_url": repo_url, "workdir": self.workdir})
+        assert local_dir is not None
+        src_root = Path(local_dir).resolve()
+        if not src_root.is_dir():
+            raise FileNotFoundError(f"local_dir does not exist or is not a directory: {src_root}")
+        for file_path in sorted(src_root.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(src_root)
+            if _should_skip_file(rel.parts[:-1], file_path.name):
+                continue
+            dst = Path(self.workdir) / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(_read_source_file(file_path))
+            shutil.copymode(file_path, dst)
+        self._emit("repo_loaded", {"source": "local_copy", "workdir": self.workdir})
         return self.workdir
 
     def list_files(self, path: str = ".") -> list[str]:
@@ -1164,9 +1297,10 @@ class LocalFakeSandbox:
             rx = re.compile(re.escape(pattern))
 
         matches: list[dict[str, Any]] = []
-        targets = [(root, root.relative_to(self.workdir).as_posix())] if root.is_file() else [
+        files = [root] if root.is_file() else sorted(root.rglob("*"))
+        targets = [
             (p, p.relative_to(self.workdir).as_posix())
-            for p in sorted(root.rglob("*"))
+            for p in files
             if p.is_file() and not _should_skip_file(p.relative_to(root).parts[:-1], p.name)
         ]
         for full, rel in targets:
@@ -1182,7 +1316,10 @@ class LocalFakeSandbox:
         return matches
 
     def read_file(self, path: str) -> str:
-        return self._resolve_path(path).read_text(encoding="utf-8")
+        target = self._resolve_path(path)
+        if _is_secret_filename(target.name):
+            raise PermissionError(f"Reading secret file is blocked: {path}")
+        return target.read_text(encoding="utf-8", errors="replace")
 
     def write_file(self, path: str, content: str) -> None:
         target = self._resolve_path(path)
@@ -1195,7 +1332,7 @@ class LocalFakeSandbox:
             return dict(_EMPTY_PATCH)
         patch_file = self._root / "sentinel_patch.diff"
         patch_file.write_text(_normalize_diff_text(diff), encoding="utf-8", newline="\n")
-        result = _apply_diff(self._run_argv, str(patch_file))
+        result = _apply_diff(self._run_argv, str(patch_file), _strip_level(diff))
         self._emit("patch_applied", {"applied": result["applied"], "method": result["method"]})
         return result
 
@@ -1294,7 +1431,7 @@ class LocalFakeSandbox:
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 break
-            last_probe = self.http_request("GET", health_path, port=port, timeout=2)
+            last_probe = self._http_request("GET", health_path, port=port, timeout=2, emit_event=False)
             if 100 <= last_probe["status"] < 500:
                 self._emit("app_started", {"command": command, "port": port, "health_status": last_probe["status"]})
                 return True
@@ -1320,7 +1457,7 @@ class LocalFakeSandbox:
             return self._log_file.read_text(encoding="utf-8", errors="replace")
         return ""
 
-    def http_request(
+    def _http_request(
         self,
         method: str,
         path: str,
@@ -1328,6 +1465,7 @@ class LocalFakeSandbox:
         body: Any = None,
         port: int | None = None,
         timeout: int = 10,
+        emit_event: bool = True,
     ) -> dict[str, Any]:
         target_port = port if port is not None else self._app_port
         spec = _prepare_http_spec(method, path, headers, body, target_port, timeout)
@@ -1361,8 +1499,21 @@ class LocalFakeSandbox:
                 "body": "",
                 "error": f"{type(exc).__name__}: {exc}",
             }
-        self._emit("http_request", {"method": spec["method"], "path": path, "status": parsed["status"]})
+        if emit_event:
+            self._emit("http_request", {"method": spec["method"], "path": path, "status": parsed["status"]})
         return parsed
+
+    def http_request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        port: int | None = None,
+        timeout: int = 10,
+    ) -> dict[str, Any]:
+        """Run an HTTP request against the app on this computer."""
+        return self._http_request(method, path, headers=headers, body=body, port=port, timeout=timeout)
 
     def close(self) -> None:
         if self._closed:
