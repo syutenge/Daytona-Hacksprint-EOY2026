@@ -1,9 +1,10 @@
 """Daytona sandbox wrapper + matching local fake sandbox for SentinelLoop.
 
-Critical-path contract shared across the team:
-- Person 1 (Daytona): owns DaytonaSandbox + LocalFakeSandbox here.
-- Person 2 (Qwen agent): plugs tool-calling into SandboxProtocol methods.
-- Person 3 (Target/exploit): uses load_repo, start_app, http_request, write_file.
+Aligned with docs/SPEC.md ("Agent engineering: how the loop actually runs"):
+- Person 1 (Daytona): owns DaytonaSandbox, LocalFakeSandbox, open_patched_sandbox.
+- Person 2 (Qwen agent): uses SANDBOX_TOOL_SCHEMAS + dispatch_sandbox_tool.
+- Person 3 (Target/exploit): uses load_repo, start_app, http_request, apply_patch,
+  check_syntax, and open_patched_sandbox for clean re-test verification.
 - Person 4 (UI/integrations): subscribes via on_event callback + reads sandbox.id.
 """
 
@@ -13,17 +14,18 @@ import base64
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
 from daytona.v0 import FileUpload, SessionExecuteRequest
 
@@ -79,6 +81,48 @@ except Exception as exc:
 print(json.dumps(out))
 """.strip()
 
+_IN_SANDBOX_GREP_SCRIPT = r"""
+import base64, json, os, re, sys
+
+spec = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+root = spec["root"]
+pattern = spec["pattern"]
+max_results = int(spec.get("max_results", 50))
+skip = {".git", ".venv", "venv", "__pycache__", "node_modules"}
+
+try:
+    rx = re.compile(pattern)
+except re.error:
+    rx = re.compile(re.escape(pattern))
+
+matches = []
+if os.path.isfile(root):
+    files = [(root, os.path.basename(root))]
+else:
+    files = []
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in skip)
+        for fn in sorted(fns):
+            if fn == ".env" or (fn.startswith(".env.") and fn != ".env.example"):
+                continue
+            full = os.path.join(dp, fn)
+            files.append((full, os.path.relpath(full, root)))
+
+for full, rel in files:
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                if rx.search(line):
+                    matches.append({"file": rel, "line": lineno, "text": line.rstrip("\r\n")})
+                    if len(matches) >= max_results:
+                        print(json.dumps(matches))
+                        sys.exit(0)
+    except OSError:
+        continue
+
+print(json.dumps(matches))
+""".strip()
+
 
 @runtime_checkable
 class SandboxProtocol(Protocol):
@@ -96,9 +140,22 @@ class SandboxProtocol(Protocol):
 
     def list_files(self, path: str = ".") -> list[str]: ...
 
+    def grep(self, pattern: str, path: str = ".", max_results: int = 50) -> list[dict[str, Any]]: ...
+
     def read_file(self, path: str) -> str: ...
 
     def write_file(self, path: str, content: str) -> None: ...
+
+    def apply_patch(self, diff: str) -> dict[str, Any]: ...
+
+    def check_syntax(self, paths: list[str] | None = None) -> dict[str, Any]: ...
+
+    def run_cmd(
+        self,
+        command: str,
+        cwd: str | None = None,
+        timeout: int = 30,
+    ) -> dict[str, Any]: ...
 
     def exec(
         self,
@@ -130,6 +187,232 @@ class SandboxProtocol(Protocol):
     ) -> dict[str, Any]: ...
 
     def close(self) -> None: ...
+
+
+# OpenAI-compatible function-calling schemas matching docs/SPEC.md (L120-L129).
+# Person 2 can pass SANDBOX_TOOL_SCHEMAS + [REPORT_FINDING_SCHEMA] directly to Qwen.
+SANDBOX_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files inside the target repository in the sandbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative directory inside the target repo (default '.').",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "Search for a regex or text pattern across files in the target repo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex or substring to search for."},
+                    "path": {"type": "string", "description": "Relative directory or file (default '.')."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read the full contents of a file in the target repo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path inside the target repo."}
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write or overwrite a file in the target repo with complete file contents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path inside the target repo."},
+                    "content": {"type": "string", "description": "Complete file contents to write."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "description": "Apply a unified diff patch (git diff format) to the target repo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "diff": {"type": "string", "description": "Unified diff patch text."}
+                },
+                "required": ["diff"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_cmd",
+            "description": "Run a shell command inside the isolated sandbox in the target repo directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run."},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 30)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "http_request",
+            "description": "Send an HTTP request to the target web app running inside the sandbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "description": "HTTP method: GET, POST, PUT, DELETE, etc."},
+                    "path": {"type": "string", "description": "URL path such as /api/orders/123."},
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Optional HTTP headers.",
+                    },
+                    "body": {
+                        "description": "Optional request body (JSON object or raw string).",
+                    },
+                },
+                "required": ["method", "path"],
+            },
+        },
+    },
+]
+
+
+def _truncate(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
+
+
+def dispatch_sandbox_tool(
+    sandbox: SandboxProtocol,
+    name: str,
+    arguments: str | dict[str, Any],
+    max_output_chars: int = 8000,
+) -> str:
+    """Execute one Qwen tool call safely and return a JSON observation string.
+
+    Never raises tool execution exceptions — catches them and returns structured
+    error feedback so the model can self-correct (per docs/SPEC.md L162).
+    """
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    except json.JSONDecodeError as exc:
+        return json.dumps({"error": f"Invalid JSON tool arguments: {exc}"})
+
+    try:
+        if name == "list_files":
+            result: Any = {"files": sandbox.list_files(args.get("path", "."))}
+        elif name == "grep":
+            result = {
+                "matches": sandbox.grep(
+                    args["pattern"],
+                    path=args.get("path", "."),
+                    max_results=int(args.get("max_results", 50)),
+                )
+            }
+        elif name == "read_file":
+            result = {"path": args["path"], "content": _truncate(sandbox.read_file(args["path"]), max_output_chars)}
+        elif name == "write_file":
+            sandbox.write_file(args["path"], args["content"])
+            syntax = sandbox.check_syntax([args["path"]]) if args["path"].endswith(".py") else {"ok": True}
+            result = {"written": True, "path": args["path"], "syntax": syntax}
+        elif name == "apply_patch":
+            result = sandbox.apply_patch(args["diff"])
+            if result.get("applied"):
+                result["syntax"] = sandbox.check_syntax()
+        elif name in ("run_cmd", "exec"):
+            res = sandbox.run_cmd(args["command"], timeout=int(args.get("timeout", 30)))
+            result = {"exit_code": res["exit_code"], "output": _truncate(res["output"], max_output_chars)}
+        elif name == "http_request":
+            resp = sandbox.http_request(
+                method=args["method"],
+                path=args["path"],
+                headers=args.get("headers"),
+                body=args.get("body"),
+                port=args.get("port"),
+            )
+            resp["body"] = _truncate(resp.get("body", ""), max_output_chars)
+            result = resp
+        else:
+            result = {"error": f"Unknown sandbox tool: {name}"}
+    except Exception as exc:
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+
+    return json.dumps(result)
+
+
+@contextmanager
+def open_patched_sandbox(
+    *,
+    sandbox_cls: type[DaytonaSandbox] | type[LocalFakeSandbox] = None,  # type: ignore[assignment]
+    repo_url: str | None = None,
+    local_dir: str | None = None,
+    branch: str | None = None,
+    patch_diff: str | None = None,
+    file_overrides: dict[str, str] | None = None,
+    start_cmd: str | None = None,
+    port: int = 8000,
+    health_path: str = "/health",
+    check_python_syntax: bool = True,
+    on_event: EventCallback | None = None,
+) -> Iterator[SandboxProtocol]:
+    """Spin up a fresh, clean sandbox, apply ONLY the patch, verify syntax & boot.
+
+    Enforces docs/SPEC.md L161 ("Clean state between fix and re-test") and L163
+    ("Patch safety: syntax/boot check before re-testing").
+    """
+    cls = sandbox_cls or DaytonaSandbox
+    with cls(on_event=on_event) as sb:
+        sb.load_repo(repo_url=repo_url, local_dir=local_dir, branch=branch)
+
+        if patch_diff:
+            patch_res = sb.apply_patch(patch_diff)
+            if not patch_res["applied"]:
+                raise RuntimeError(f"Failed to apply patch in clean sandbox: {patch_res['output']}")
+
+        if file_overrides:
+            for rel_path, content in file_overrides.items():
+                sb.write_file(rel_path, content)
+
+        if check_python_syntax:
+            syntax = sb.check_syntax()
+            if not syntax["ok"]:
+                raise RuntimeError(f"Patched code failed Python syntax check:\n{syntax['output']}")
+
+        if start_cmd:
+            sb.start_app(start_cmd, port=port, health_path=health_path)
+
+        yield sb
 
 
 def _should_skip_file(rel_parts: tuple[str, ...], filename: str) -> bool:
@@ -172,6 +455,13 @@ def _prepare_http_spec(
         "body": body_str,
         "timeout": timeout,
     }
+
+
+def _normalize_diff_text(diff: str) -> str:
+    text = diff.replace("\r\n", "\n")
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
 
 
 class DaytonaSandbox:
@@ -235,7 +525,7 @@ class DaytonaSandbox:
         if not repo_url and not local_dir:
             raise ValueError("Provide at least one of repo_url or local_dir.")
 
-        self.exec(f"rm -rf {shlex.quote(self.workdir)} && mkdir -p {shlex.quote(self.workdir)}", cwd="/")
+        self.run_cmd(f"rm -rf {shlex.quote(self.workdir)} && mkdir -p {shlex.quote(self.workdir)}", cwd="/")
 
         if repo_url:
             try:
@@ -269,7 +559,7 @@ class DaytonaSandbox:
             uploads.append(FileUpload(source=file_path.read_bytes(), destination=dst))
 
         mkdir_cmd = "mkdir -p " + " ".join(shlex.quote(d) for d in sorted(subdirs))
-        self.exec(mkdir_cmd, cwd="/")
+        self.run_cmd(mkdir_cmd, cwd="/")
         if uploads:
             self._sandbox.fs.upload_files(uploads)
 
@@ -292,9 +582,21 @@ class DaytonaSandbox:
             "        out.append(os.path.relpath(os.path.join(dp, fn), root))\n"
             "print(json.dumps(out))"
         )
-        res = self.exec(f"python3 -c {shlex.quote(py)} {shlex.quote(target_dir)}", cwd="/")
+        res = self.run_cmd(f"python3 -c {shlex.quote(py)} {shlex.quote(target_dir)}", cwd="/")
         if res["exit_code"] != 0:
             raise RuntimeError(f"list_files failed for {target_dir}: {res['output']}")
+        return json.loads(res["output"].strip() or "[]")
+
+    def grep(self, pattern: str, path: str = ".", max_results: int = 50) -> list[dict[str, Any]]:
+        target_path = self._resolve_path(path)
+        spec = {"root": target_path, "pattern": pattern, "max_results": max_results}
+        encoded = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+        res = self.run_cmd(
+            f"python3 -c {shlex.quote(_IN_SANDBOX_GREP_SCRIPT)} {shlex.quote(encoded)}",
+            cwd="/",
+        )
+        if res["exit_code"] != 0:
+            raise RuntimeError(f"grep failed: {res['output']}")
         return json.loads(res["output"].strip() or "[]")
 
     def read_file(self, path: str) -> str:
@@ -307,11 +609,49 @@ class DaytonaSandbox:
     def write_file(self, path: str, content: str) -> None:
         full_path = self._resolve_path(path)
         parent = posixpath.dirname(full_path)
-        self.exec(f"mkdir -p {shlex.quote(parent)}", cwd="/")
+        self.run_cmd(f"mkdir -p {shlex.quote(parent)}", cwd="/")
         self._sandbox.fs.upload_file(content.encode("utf-8"), full_path)
         self._emit("file_written", {"path": path, "bytes": len(content.encode("utf-8"))})
 
-    def exec(
+    def apply_patch(self, diff: str) -> dict[str, Any]:
+        """Apply a unified diff inside self.workdir using `git apply` (fallback: `patch -p1`)."""
+        patch_path = "/tmp/sentinel_patch.diff"
+        self._sandbox.fs.upload_file(_normalize_diff_text(diff).encode("utf-8"), patch_path)
+
+        res = self.run_cmd(f"git apply --whitespace=nowarn {shlex.quote(patch_path)}", cwd=self.workdir)
+        method = "git apply"
+        if res["exit_code"] != 0:
+            fallback = self.run_cmd(f"patch -p1 --forward -i {shlex.quote(patch_path)}", cwd=self.workdir)
+            if fallback["exit_code"] == 0:
+                res = fallback
+                method = "patch -p1"
+            else:
+                res = {
+                    "exit_code": res["exit_code"],
+                    "output": f"git apply failed:\n{res['output']}\npatch -p1 failed:\n{fallback['output']}",
+                }
+
+        applied = res["exit_code"] == 0
+        self._emit("patch_applied", {"applied": applied, "method": method})
+        return {"applied": applied, "method": method, "output": res["output"].strip()}
+
+    def check_syntax(self, paths: list[str] | None = None) -> dict[str, Any]:
+        """Compile Python files via py_compile so broken patches fail fast."""
+        if paths is None:
+            py_files = [f for f in self.list_files() if f.endswith(".py")]
+        else:
+            py_files = [p for p in paths if p.endswith(".py")]
+
+        if not py_files:
+            return {"ok": True, "checked": [], "output": ""}
+
+        cmd = "python3 -m py_compile " + " ".join(shlex.quote(p) for p in py_files)
+        res = self.run_cmd(cmd, cwd=self.workdir)
+        ok = res["exit_code"] == 0
+        self._emit("syntax_checked", {"ok": ok, "files": len(py_files)})
+        return {"ok": ok, "checked": py_files, "output": res["output"].strip()}
+
+    def run_cmd(
         self,
         command: str,
         cwd: str | None = None,
@@ -324,6 +664,9 @@ class DaytonaSandbox:
             "output": resp.result or "",
         }
 
+    # Alias kept for backward compatibility
+    exec = run_cmd
+
     def _stop_app(self) -> None:
         if self._app_session_id:
             try:
@@ -332,15 +675,12 @@ class DaytonaSandbox:
                 pass
             self._app_session_id = None
             self._app_cmd_id = None
-        # Ensure nothing still holds the port inside the sandbox.
-        kill_py = (
-            "import os, signal, subprocess\n"
-            "p = subprocess.run(['sh', '-c', "
-            f"'fuser -k {self._app_port}/tcp 2>/dev/null || pkill -f {shlex.quote(self._app_command or '')} 2>/dev/null || true'"
-            "])"
-        )
         if self._app_command:
-            self.exec(f"python3 -c {shlex.quote(kill_py)}", cwd="/", timeout=10)
+            kill_cmd = (
+                f"fuser -k {self._app_port}/tcp 2>/dev/null || "
+                f"pkill -f {shlex.quote(self._app_command)} 2>/dev/null || true"
+            )
+            self.run_cmd(kill_cmd, cwd="/", timeout=10)
 
     def start_app(
         self,
@@ -349,7 +689,7 @@ class DaytonaSandbox:
         health_path: str = "/health",
         startup_timeout: float = 20.0,
     ) -> bool:
-        """Start the target web app in a background Daytona session and wait until ready."""
+        """Start the target web app in a background Daytona session and poll until ready."""
         self._stop_app()
 
         self._app_command = command
@@ -425,7 +765,7 @@ class DaytonaSandbox:
         spec = _prepare_http_spec(method, path, headers, body, target_port, timeout)
         encoded = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
         cmd = f"python3 -c {shlex.quote(_IN_SANDBOX_HTTP_SCRIPT)} {shlex.quote(encoded)}"
-        res = self.exec(cmd, cwd="/", timeout=timeout + 10)
+        res = self.run_cmd(cmd, cwd="/", timeout=timeout + 10)
         raw = res["output"].strip()
         try:
             parsed = json.loads(raw.splitlines()[-1]) if raw else {}
@@ -535,6 +875,30 @@ class LocalFakeSandbox:
             out.append(rel.as_posix())
         return out
 
+    def grep(self, pattern: str, path: str = ".", max_results: int = 50) -> list[dict[str, Any]]:
+        root = self._resolve_path(path)
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            rx = re.compile(re.escape(pattern))
+
+        matches: list[dict[str, Any]] = []
+        targets = [(root, root.name)] if root.is_file() else [
+            (p, p.relative_to(root).as_posix())
+            for p in sorted(root.rglob("*"))
+            if p.is_file() and not _should_skip_file(p.relative_to(root).parts[:-1], p.name)
+        ]
+        for full, rel in targets:
+            try:
+                for lineno, line in enumerate(full.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                    if rx.search(line):
+                        matches.append({"file": rel, "line": lineno, "text": line})
+                        if len(matches) >= max_results:
+                            return matches
+            except OSError:
+                continue
+        return matches
+
     def read_file(self, path: str) -> str:
         return self._resolve_path(path).read_text(encoding="utf-8")
 
@@ -544,7 +908,43 @@ class LocalFakeSandbox:
         target.write_text(content, encoding="utf-8")
         self._emit("file_written", {"path": path, "bytes": len(content.encode("utf-8"))})
 
-    def exec(
+    def apply_patch(self, diff: str) -> dict[str, Any]:
+        patch_file = Path(self._tmp.name) / "sentinel_patch.diff"
+        patch_file.write_text(_normalize_diff_text(diff), encoding="utf-8")
+
+        res = self.run_cmd(f"git apply --whitespace=nowarn {shlex.quote(str(patch_file))}", cwd=self.workdir)
+        method = "git apply"
+        if res["exit_code"] != 0:
+            fallback = self.run_cmd(f"patch -p1 --forward -i {shlex.quote(str(patch_file))}", cwd=self.workdir)
+            if fallback["exit_code"] == 0:
+                res = fallback
+                method = "patch -p1"
+            else:
+                res = {
+                    "exit_code": res["exit_code"],
+                    "output": f"git apply failed:\n{res['output']}\npatch -p1 failed:\n{fallback['output']}",
+                }
+
+        applied = res["exit_code"] == 0
+        self._emit("patch_applied", {"applied": applied, "method": method})
+        return {"applied": applied, "method": method, "output": res["output"].strip()}
+
+    def check_syntax(self, paths: list[str] | None = None) -> dict[str, Any]:
+        if paths is None:
+            py_files = [f for f in self.list_files() if f.endswith(".py")]
+        else:
+            py_files = [p for p in paths if p.endswith(".py")]
+
+        if not py_files:
+            return {"ok": True, "checked": [], "output": ""}
+
+        cmd = "python3 -m py_compile " + " ".join(shlex.quote(p) for p in py_files)
+        res = self.run_cmd(cmd, cwd=self.workdir)
+        ok = res["exit_code"] == 0
+        self._emit("syntax_checked", {"ok": ok, "files": len(py_files)})
+        return {"ok": ok, "checked": py_files, "output": res["output"].strip()}
+
+    def run_cmd(
         self,
         command: str,
         cwd: str | None = None,
@@ -563,6 +963,8 @@ class LocalFakeSandbox:
             "output": (proc.stdout or "") + (proc.stderr or ""),
         }
 
+    exec = run_cmd
+
     def _stop_app(self) -> None:
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
@@ -571,16 +973,6 @@ class LocalFakeSandbox:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
         self._proc = None
-
-    @staticmethod
-    def _pick_free_port(preferred: int) -> int:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", preferred))
-                return preferred
-            except OSError:
-                s.bind(("127.0.0.1", 0))
-                return int(s.getsockname()[1])
 
     def start_app(
         self,

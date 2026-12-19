@@ -1,17 +1,16 @@
 """End-to-end smoke test for SentinelLoop's Daytona sandbox layer (Person 1).
 
-Proves the full sandbox primitive cycle needed by Persons 2, 3, and 4:
-  1. Create Daytona sandbox (or LocalFakeSandbox with --local)
-  2. Load a repo (tests git clone if --repo-url is passed, or direct upload)
-  3. List & read files
-  4. Start the web app in a background session & wait for /health
-  5. Send an HTTP request inside the sandbox (simulating exploit -> HTTP 200 leak)
-  6. Patch the file with write_file, restart app (or run in a clean 2nd sandbox)
-  7. Re-run the exact same HTTP request (simulating verified fix -> HTTP 403)
-  8. Delete sandbox cleanly
+Tests every spec requirement from docs/SPEC.md:
+  1. Sandbox #1: create -> load repo -> list_files -> grep -> read_file -> run_cmd
+  2. Start target app (readiness check) -> http_request confirms BEFORE leak (200)
+  3. Dispatch tool call helper (dispatch_sandbox_tool) + error feedback check
+  4. Sandbox #2 (CLEAN STATE via open_patched_sandbox): fresh sandbox -> apply unified
+     diff via apply_patch -> check_syntax -> boot check -> exact same http_request
+     now returns AFTER blocked (403), while legit owner still gets 200
+  5. Both sandboxes deleted cleanly
 
 Usage:
-  python test_sandbox.py           # runs live against Daytona
+  python test_sandbox.py           # runs live against Daytona (2 clean sandboxes)
   python test_sandbox.py --local   # runs against LocalFakeSandbox (instant)
   python test_sandbox.py --repo-url https://github.com/octocat/Hello-World.git
 """
@@ -19,12 +18,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
-import sys
 import tempfile
 from pathlib import Path
 
-from sentinel.sandbox import DaytonaSandbox, LocalFakeSandbox
+from sentinel.sandbox import (
+    SANDBOX_TOOL_SCHEMAS,
+    DaytonaSandbox,
+    LocalFakeSandbox,
+    dispatch_sandbox_tool,
+    open_patched_sandbox,
+)
 
 VULN_APP = '''"""Minimal stdlib HTTP server with a seeded IDOR bug for sandbox smoke tests."""
 import json
@@ -79,46 +84,67 @@ def run_smoke_test(use_local: bool, repo_url: str | None) -> None:
     port = 18080 if use_local else 8000
     app_src = VULN_APP.replace("8000", str(port))
     patched_src = PATCHED_APP.replace("8000", str(port))
+    unified_diff = "".join(
+        difflib.unified_diff(
+            app_src.splitlines(keepends=True),
+            patched_src.splitlines(keepends=True),
+            fromfile="a/app.py",
+            tofile="b/app.py",
+        )
+    )
+
+    assert len(SANDBOX_TOOL_SCHEMAS) == 7
 
     with tempfile.TemporaryDirectory() as tmp:
         demo_dir = Path(tmp)
         (demo_dir / "app.py").write_text(app_src, encoding="utf-8")
 
-        print(f"\n=== 1. Running BEFORE (vulnerable) in {cls.__name__} ===")
-        with cls(on_event=log_event) as sb:
+        print(f"\n=== 1. Sandbox #1 (BEFORE / vulnerable) in {cls.__name__} ===")
+        with cls(on_event=log_event) as sb1:
             if repo_url:
-                print(f"Testing git clone of {repo_url} (with fallback to upload)...")
-                sb.load_repo(repo_url=repo_url, local_dir=str(demo_dir))
-                # Ensure our runnable smoke app exists if we cloned an arbitrary repo
-                if "app.py" not in sb.list_files():
-                    sb.write_file("app.py", app_src)
+                sb1.load_repo(repo_url=repo_url, local_dir=str(demo_dir))
+                if "app.py" not in sb1.list_files():
+                    sb1.write_file("app.py", app_src)
             else:
-                sb.load_repo(local_dir=str(demo_dir))
+                sb1.load_repo(local_dir=str(demo_dir))
 
-            files = sb.list_files()
-            print(f"  Files in sandbox: {files}")
+            files = sb1.list_files()
             assert "app.py" in files
-            assert "ORDERS" in sb.read_file("app.py")
+            hits = sb1.grep(r"/api/orders/")
+            print(f"  grep('/api/orders/') -> {hits}")
+            assert len(hits) == 1 and hits[0]["file"] == "app.py"
 
-            sb.start_app("python3 app.py", port=port, health_path="/health")
+            # Verify dispatch_sandbox_tool (for Person 2's Qwen loop) + error feedback
+            cmd_obs = json.loads(dispatch_sandbox_tool(sb1, "run_cmd", {"command": "python3 --version"}))
+            assert cmd_obs["exit_code"] == 0 and "Python 3" in cmd_obs["output"]
+            err_obs = json.loads(dispatch_sandbox_tool(sb1, "read_file", {"path": "does_not_exist.py"}))
+            assert "error" in err_obs
 
-            before = sb.http_request("GET", "/api/orders/123", headers={"X-User": "alice"}, port=port)
+            sb1.start_app("python3 app.py", port=port, health_path="/health")
+
+            before = sb1.http_request("GET", "/api/orders/123", headers={"X-User": "alice"}, port=port)
             print(f"  BEFORE exploit response: status={before['status']} body={before['body']}")
             assert before["status"] == 200 and "bob" in before["body"], f"Expected leak, got {before}"
 
-            print("\n=== 2. Applying patch + restarting app in same sandbox ===")
-            sb.write_file("app.py", patched_src)
-            sb.restart_app()
+        print(f"\n=== 2. Sandbox #2 (CLEAN RE-TEST via open_patched_sandbox) in {cls.__name__} ===")
+        with open_patched_sandbox(
+            sandbox_cls=cls,
+            local_dir=str(demo_dir),
+            patch_diff=unified_diff,
+            start_cmd="python3 app.py",
+            port=port,
+            health_path="/health",
+            on_event=log_event,
+        ) as sb2:
+            after = sb2.http_request("GET", "/api/orders/123", headers={"X-User": "alice"}, port=port)
+            print(f"  AFTER exploit response: status={after['status']} body={after['body']}")
+            assert after["status"] == 403, f"Expected 403 after patch, got {after}"
 
-            after_same = sb.http_request("GET", "/api/orders/123", headers={"X-User": "alice"}, port=port)
-            print(f"  AFTER (same sandbox): status={after_same['status']} body={after_same['body']}")
-            assert after_same["status"] == 403, f"Expected 403 after patch, got {after_same}"
-
-            legit = sb.http_request("GET", "/api/orders/123", headers={"X-User": "bob"}, port=port)
+            legit = sb2.http_request("GET", "/api/orders/123", headers={"X-User": "bob"}, port=port)
             print(f"  Legit owner check (bob): status={legit['status']} body={legit['body']}")
             assert legit["status"] == 200 and json.loads(legit["body"])["owner"] == "bob"
 
-    print("\nALL SANDBOX SMOKE TESTS PASSED!")
+    print("\nALL SPEC-ALIGNED SANDBOX TESTS PASSED!")
 
 
 if __name__ == "__main__":
