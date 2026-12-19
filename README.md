@@ -63,3 +63,7 @@ Alook runs locally instead of using a key: see [04_alook.md](04_alook.md).
 ## Responsible use
 
 Only run SentinelLoop against code and apps you own or have written permission to test. Exploits and patches run in sandboxes, never on your machine, and API keys are never sent to a sandbox.
+
+## License
+
+[MIT](LICENSE)
