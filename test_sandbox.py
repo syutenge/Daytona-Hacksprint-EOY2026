@@ -97,7 +97,7 @@ def run_smoke_test(use_local: bool, repo_url: str | None) -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         demo_dir = Path(tmp)
-        (demo_dir / "app.py").write_text(app_src, encoding="utf-8")
+        (demo_dir / "app.py").write_text(app_src, encoding="utf-8", newline="\n")
 
         print(f"\n=== 1. Sandbox #1 (BEFORE / vulnerable) in {cls.__name__} ===")
         with cls(on_event=log_event) as sb1:
