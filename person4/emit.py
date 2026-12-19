@@ -10,5 +10,7 @@ def emit(type, **data):
         body = json.dumps({"type": type, **data}, default=str).encode("utf-8")
         req = urllib.request.Request(URL, body, {"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=1).close()
+        return True
     except Exception as e:
         print(f"[emit] UI not reached: {e}")
+        return False

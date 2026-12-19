@@ -6,7 +6,7 @@ SentinelLoop is a security agent for code you own. It finds a vulnerability, pro
 
 Built for the Daytona HackSprint, December 2026.
 
-> **Status:** project setup only. The loop below is the plan and is not built yet.
+> **Status:** the full loop runs on the demo app in `target/` with a scripted model. It has not been run yet with a live AI model or on real Daytona.
 
 ## How it works
 
@@ -20,6 +20,30 @@ Our code, not the model, decides whether an exploit succeeded by checking the HT
 The full plan, with agent design, build phases and demo notes, is in [docs/SPEC.md](docs/SPEC.md).
 
 **MVP:** one seeded repo, one broken-access-control bug, the full loop, and a before/after in the terminal.
+
+## Run it
+
+Do the [setup](#setup) first.
+
+```powershell
+python run_agent.py --offline
+```
+
+This opens the dashboard and runs the whole loop with a scripted model, so it needs no keys. The demo app runs on your computer.
+
+```powershell
+python run_agent.py
+```
+
+This uses the AI model and Daytona. It needs `LLM_API_KEY` and `DAYTONA_API_KEY` in `.env`.
+
+If port 8000 is taken, add `--port 8200`. For terminal output only, add `--no-dashboard`.
+
+Run the tests (no keys needed):
+
+```powershell
+python -m unittest test_agent test_sandbox_regressions
+```
 
 ## Sponsor tools
 

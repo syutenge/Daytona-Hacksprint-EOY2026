@@ -2,7 +2,9 @@
 
 Run `python server.py`, then open http://127.0.0.1:8000. No pip installs.
 
-## For Person 2: send events from the loop
+`python run_agent.py` in the main folder starts this dashboard itself and sends it live events (see `dashboard.py`).
+
+## Sending events from other code
 
 Copy `emit.py` next to the loop, then:
 
