@@ -1,0 +1,9 @@
+# Sponsor SDKs
+daytona[v0-sdk]>=2.17,<3
+openai>=3.74,<4
+
+# App
+fastapi>=0.168,<1
+uvicorn>=0.58,<1
+httpx>=0.29,<1
+python-dotenv>=1.2,<2

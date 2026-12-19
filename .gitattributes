@@ -1,0 +1,5 @@
+# Patches and scripts run in Linux sandboxes, where CRLF line endings break them.
+* text=auto eol=lf
+*.png binary
+*.gif binary
+*.mp4 binary
